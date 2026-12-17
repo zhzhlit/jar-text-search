@@ -1,0 +1,51 @@
+<idea-plugin>
+    <id>io.github.zhzhlit.jartextsearch</id>
+    <name>Jar Text Search</name>
+    <vendor email="zhzhlit@users.noreply.github.com" url="https://github.com/zhzhlit/jar-text-search">zhzhlit</vendor>
+
+    <description><![CDATA[
+        <p>Search string literals inside decompiled <code>.class</code> bytecode and resource files across all project dependency JARs directly from IntelliJ IDEA's <b>Search Everywhere</b> popup.</p>
+        <h3>Key Features</h3>
+        <ul>
+            <li><b>Native Search Everywhere Integration</b>: Adds a dedicated <b>Jar Text</b> tab alongside <i>Classes / Files / Symbols / Text</i>, with instant filtering and direct navigation.</li>
+            <li><b>Exact Method &amp; Line Jump</b>: Parses JVM constant pool and <code>LineNumberTable</code> bytecode to jump straight to the matching method and source line in the decompiled view.</li>
+            <li><b>Multi-Keyword AND Query</b>: Combine terms with <code>&amp;&amp;</code> (e.g. <code>.parent &amp;&amp; META-INF</code>) to narrow results immediately.</li>
+            <li><b>Resource File Support</b>: Also searches <code>.xml</code>, <code>.properties</code>, <code>.yml</code>, <code>.factories</code>, <code>.components</code>, and <code>META-INF/services/*</code> inside JARs.</li>
+            <li><b>Customizable Priority Packages</b>: Configure your own priority package prefixes in <i>Settings &rarr; Tools &rarr; Jar Text Search</i> so your internal/company packages always rank first.</li>
+        </ul>
+    ]]></description>
+
+    <change-notes><![CDATA[
+        <h3>1.0.0</h3>
+        <ul>
+            <li>Initial release with native Search Everywhere <b>Jar Text</b> tab.</li>
+            <li>JVM constant pool &amp; LineNumberTable parser for exact method and line navigation.</li>
+            <li>Configurable priority package prefixes, case sensitivity, resource search, and JAR exclusion patterns.</li>
+        </ul>
+    ]]></change-notes>
+
+    <depends>com.intellij.modules.platform</depends>
+    <depends>com.intellij.modules.java</depends>
+
+    <extensions defaultExtensionNs="com.intellij">
+        <searchEverywhereContributor
+                implementation="io.github.jartextsearch.search.JarTextSearchEverywhereContributor$Factory"/>
+        <applicationService
+                serviceImplementation="io.github.jartextsearch.settings.JarTextSearchSettings"/>
+        <applicationConfigurable
+                parentId="tools"
+                instance="io.github.jartextsearch.settings.JarTextSearchConfigurable"
+                id="io.github.jartextsearch.settings.JarTextSearchConfigurable"
+                displayName="Jar Text Search"/>
+    </extensions>
+
+    <actions>
+        <action id="JarTextSearch.OpenPopup"
+                class="io.github.jartextsearch.action.OpenJarTextSearchAction"
+                text="Search Text in Dependency JARs"
+                description="Open Search Everywhere directly on the Jar Text tab">
+            <add-to-group group-id="FindMenuGroup" anchor="last"/>
+            <keyboard-shortcut keymap="$default" first-keystroke="control alt J"/>
+        </action>
+    </actions>
+</idea-plugin>
