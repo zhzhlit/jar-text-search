@@ -2,8 +2,10 @@ package io.github.jartextsearch.search;
 
 import com.intellij.icons.AllIcons;
 import com.intellij.ide.actions.searcheverywhere.FoundItemDescriptor;
+import com.intellij.ide.actions.searcheverywhere.PossibleSlowContributor;
 import com.intellij.ide.actions.searcheverywhere.SearchEverywhereContributor;
 import com.intellij.ide.actions.searcheverywhere.SearchEverywhereContributorFactory;
+import com.intellij.ide.actions.searcheverywhere.SearchEverywhereManager;
 import com.intellij.ide.actions.searcheverywhere.WeightedSearchEverywhereContributor;
 import com.intellij.openapi.actionSystem.AnActionEvent;
 import com.intellij.openapi.actionSystem.CommonDataKeys;
@@ -14,6 +16,8 @@ import com.intellij.openapi.editor.ScrollType;
 import com.intellij.openapi.fileEditor.FileEditorManager;
 import com.intellij.openapi.fileEditor.OpenFileDescriptor;
 import com.intellij.openapi.progress.ProgressIndicator;
+import com.intellij.openapi.project.DumbAware;
+import com.intellij.openapi.project.IndexNotReadyException;
 import com.intellij.openapi.project.Project;
 import com.intellij.openapi.util.TextRange;
 import com.intellij.openapi.vfs.JarFileSystem;
@@ -22,6 +26,7 @@ import com.intellij.psi.*;
 import com.intellij.ui.ColoredListCellRenderer;
 import com.intellij.ui.SimpleTextAttributes;
 import com.intellij.util.Processor;
+import io.github.jartextsearch.index.ClassBytecodeLocator;
 import io.github.jartextsearch.index.JarSearchIndexService;
 import io.github.jartextsearch.index.JarSearchMatch;
 import io.github.jartextsearch.settings.JarTextSearchSettings;
@@ -32,9 +37,9 @@ import org.jetbrains.annotations.Nullable;
 import javax.swing.*;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Locale;
 
-public class JarTextSearchEverywhereContributor implements WeightedSearchEverywhereContributor<JarSearchMatch> {
+public class JarTextSearchEverywhereContributor
+        implements WeightedSearchEverywhereContributor<JarSearchMatch>, PossibleSlowContributor, DumbAware {
 
     public static final String ID = "JarTextSearchEverywhereContributor";
 
@@ -78,11 +83,31 @@ public class JarTextSearchEverywhereContributor implements WeightedSearchEverywh
         if (project == null || project.isDisposed()) {
             return;
         }
+        if (!isJarTextTabActive(project)) {
+            return;
+        }
         JarSearchIndexService.getInstance(project).search(
                 pattern,
                 progressIndicator,
                 match -> consumer.process(new FoundItemDescriptor<>(match, match.weight))
         );
+    }
+
+    /**
+     * Avoid scanning dependency JARs when the user is searching in the "All" tab (Shift+Shift).
+     * Only run when the dedicated "Jar Text" tab is active, or when invoked outside the popup
+     * (e.g. "Open in Find Tool Window").
+     */
+    private static boolean isJarTextTabActive(@NotNull Project project) {
+        SearchEverywhereManager manager = SearchEverywhereManager.getInstance(project);
+        if (!manager.isShown()) {
+            return true;
+        }
+        try {
+            return ID.equals(manager.getSelectedTabID());
+        } catch (IllegalStateException ignored) {
+            return true;
+        }
     }
 
     @Override
@@ -154,8 +179,6 @@ public class JarTextSearchEverywhereContributor implements WeightedSearchEverywh
         }
 
         String primary = keywords.get(0);
-        String haystack = caseSensitive ? docText : docText.toLowerCase(Locale.ROOT);
-        String needle = caseSensitive ? primary : primary.toLowerCase(Locale.ROOT);
 
         // 1. For non-class resources, prefer exact line hit first
         if (!selected.isClass && selected.lineNumber > 0) {
@@ -163,7 +186,7 @@ public class JarTextSearchEverywhereContributor implements WeightedSearchEverywh
             if (lineIdx < editor.getDocument().getLineCount()) {
                 int lineStart = editor.getDocument().getLineStartOffset(lineIdx);
                 int lineEnd = editor.getDocument().getLineEndOffset(lineIdx);
-                int hit = indexOfInRange(haystack, needle, lineStart, lineEnd);
+                int hit = ClassBytecodeLocator.indexOfText(docText, primary, lineStart, lineEnd, caseSensitive);
                 if (hit >= 0) {
                     selectAndScroll(editor, hit, primary.length());
                     return true;
@@ -177,8 +200,8 @@ public class JarTextSearchEverywhereContributor implements WeightedSearchEverywh
             List<TextRange> methodRanges = ReadAction.compute(() -> findMethodRanges(project, vf, selected.methodName));
             for (TextRange range : methodRanges) {
                 int start = Math.max(0, range.getStartOffset());
-                int end = Math.min(haystack.length(), range.getEndOffset());
-                int hit = indexOfInRange(haystack, needle, start, end);
+                int end = Math.min(docText.length(), range.getEndOffset());
+                int hit = ClassBytecodeLocator.indexOfText(docText, primary, start, end, caseSensitive);
                 if (hit >= 0) {
                     selectAndScroll(editor, hit, primary.length());
                     return true;
@@ -187,7 +210,7 @@ public class JarTextSearchEverywhereContributor implements WeightedSearchEverywh
         }
 
         // 3. Fallback: search entire decompiled/resource document text (covers <clinit>, lambdas, annotations, constants)
-        int hit = haystack.indexOf(needle);
+        int hit = ClassBytecodeLocator.indexOfText(docText, primary, 0, docText.length(), caseSensitive);
         if (hit >= 0) {
             selectAndScroll(editor, hit, primary.length());
             return true;
@@ -196,8 +219,7 @@ public class JarTextSearchEverywhereContributor implements WeightedSearchEverywh
         // 4. Try secondary keywords if primary was folded/transformed by decompiler
         for (int i = 1; i < keywords.size(); i++) {
             String kw = keywords.get(i);
-            String subNeedle = caseSensitive ? kw : kw.toLowerCase(Locale.ROOT);
-            int subHit = haystack.indexOf(subNeedle);
+            int subHit = ClassBytecodeLocator.indexOfText(docText, kw, 0, docText.length(), caseSensitive);
             if (subHit >= 0) {
                 selectAndScroll(editor, subHit, kw.length());
                 return true;
@@ -206,15 +228,10 @@ public class JarTextSearchEverywhereContributor implements WeightedSearchEverywh
         return false;
     }
 
-    private static int indexOfInRange(String haystack, String needle, int start, int end) {
-        if (start >= end || start >= haystack.length()) {
-            return -1;
-        }
-        int idx = haystack.indexOf(needle, start);
-        return (idx >= 0 && idx + needle.length() <= end) ? idx : -1;
-    }
-
     private static void selectAndScroll(Editor editor, int offset, int length) {
+        if (editor.isDisposed()) {
+            return;
+        }
         int docLen = editor.getDocument().getTextLength();
         int safeStart = Math.max(0, Math.min(offset, docLen));
         int safeEnd = Math.max(safeStart, Math.min(safeStart + length, docLen));
@@ -225,45 +242,53 @@ public class JarTextSearchEverywhereContributor implements WeightedSearchEverywh
 
     private static List<TextRange> findMethodRanges(Project project, VirtualFile vf, String methodName) {
         List<TextRange> ranges = new ArrayList<>();
-        PsiFile psiFile = PsiManager.getInstance(project).findFile(vf);
-        if (!(psiFile instanceof PsiClassOwner)) {
-            return ranges;
-        }
-        for (PsiClass psiClass : ((PsiClassOwner) psiFile).getClasses()) {
-            PsiMethod[] methods = "<init>".equals(methodName)
-                    ? psiClass.getConstructors()
-                    : psiClass.findMethodsByName(methodName, false);
-            for (PsiMethod m : methods) {
-                PsiElement nav = m.getNavigationElement();
-                TextRange range = (nav != null ? nav.getTextRange() : null);
-                if (range == null) {
-                    range = m.getTextRange();
-                }
-                if (range != null && range.getLength() > 0) {
-                    ranges.add(range);
+        try {
+            PsiFile psiFile = PsiManager.getInstance(project).findFile(vf);
+            if (!(psiFile instanceof PsiClassOwner)) {
+                return ranges;
+            }
+            for (PsiClass psiClass : ((PsiClassOwner) psiFile).getClasses()) {
+                PsiMethod[] methods = "<init>".equals(methodName)
+                        ? psiClass.getConstructors()
+                        : psiClass.findMethodsByName(methodName, false);
+                for (PsiMethod m : methods) {
+                    PsiElement nav = m.getNavigationElement();
+                    TextRange range = (nav != null ? nav.getTextRange() : null);
+                    if (range == null) {
+                        range = m.getTextRange();
+                    }
+                    if (range != null && range.getLength() > 0) {
+                        ranges.add(range);
+                    }
                 }
             }
+        } catch (IndexNotReadyException ignored) {
+            return ranges;
         }
         return ranges;
     }
 
     private static @Nullable PsiElement findTargetMethod(Project project, VirtualFile vf, String methodName) {
-        PsiFile psiFile = PsiManager.getInstance(project).findFile(vf);
-        if (!(psiFile instanceof PsiClassOwner)) {
-            return null;
-        }
-        for (PsiClass psiClass : ((PsiClassOwner) psiFile).getClasses()) {
-            if ("<init>".equals(methodName)) {
-                PsiMethod[] constructors = psiClass.getConstructors();
-                if (constructors.length > 0) {
-                    return constructors[0];
-                }
-            } else {
-                PsiMethod[] methods = psiClass.findMethodsByName(methodName, false);
-                if (methods.length > 0) {
-                    return methods[0];
+        try {
+            PsiFile psiFile = PsiManager.getInstance(project).findFile(vf);
+            if (!(psiFile instanceof PsiClassOwner)) {
+                return null;
+            }
+            for (PsiClass psiClass : ((PsiClassOwner) psiFile).getClasses()) {
+                if ("<init>".equals(methodName)) {
+                    PsiMethod[] constructors = psiClass.getConstructors();
+                    if (constructors.length > 0) {
+                        return constructors[0];
+                    }
+                } else {
+                    PsiMethod[] methods = psiClass.findMethodsByName(methodName, false);
+                    if (methods.length > 0) {
+                        return methods[0];
+                    }
                 }
             }
+        } catch (IndexNotReadyException ignored) {
+            return null;
         }
         return null;
     }

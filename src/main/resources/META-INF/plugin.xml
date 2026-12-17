@@ -16,6 +16,12 @@
     ]]></description>
 
     <change-notes><![CDATA[
+        <h3>1.0.1</h3>
+        <ul>
+            <li><b>Major Performance &amp; Memory Optimization</b>: Filter JVM metadata descriptors/attributes during constant pool extraction, remove duplicate lowercase text copies, and enforce a bounded LRU + SoftReference index cache to prevent UI freezes and OOM on large multi-module projects.</li>
+            <li><b>Eliminate "All" Tab Overhead</b>: Only scan dependency JARs when the dedicated <b>Jar Text</b> tab is active (or via <code>Ctrl+Alt+J</code>), keeping regular <code>Shift+Shift</code> searches instant.</li>
+            <li><b>Faster &amp; Safer Indexing</b>: Add per-JAR concurrency locks, reuse <code>ZipFile</code> handles per JAR, cache project library lists with automatic invalidation on root changes, raise minimum ASCII query length to 3 (2 for CJK), and guard bytecode switch offsets.</li>
+        </ul>
         <h3>1.0.0</h3>
         <ul>
             <li>Initial release with native Search Everywhere <b>Jar Text</b> tab.</li>

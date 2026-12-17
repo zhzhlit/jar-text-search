@@ -4,13 +4,48 @@ import org.jetbrains.annotations.Nullable;
 
 import java.nio.charset.StandardCharsets;
 import java.util.HashSet;
-import java.util.Locale;
 import java.util.Set;
 
 /**
  * Zero-dependency JVM .class constant pool and LineNumberTable parser.
  */
 public final class ClassBytecodeLocator {
+
+    private static final Set<String> JVM_ATTR_NAMES = Set.of(
+            "Code",
+            "LineNumberTable",
+            "LocalVariableTable",
+            "LocalVariableTypeTable",
+            "StackMapTable",
+            "Exceptions",
+            "InnerClasses",
+            "Signature",
+            "SourceFile",
+            "ConstantValue",
+            "RuntimeVisibleAnnotations",
+            "RuntimeInvisibleAnnotations",
+            "RuntimeVisibleParameterAnnotations",
+            "RuntimeInvisibleParameterAnnotations",
+            "RuntimeVisibleTypeAnnotations",
+            "RuntimeInvisibleTypeAnnotations",
+            "AnnotationDefault",
+            "BootstrapMethods",
+            "MethodParameters",
+            "NestHost",
+            "NestMembers",
+            "PermittedSubclasses",
+            "Record",
+            "Deprecated",
+            "Synthetic",
+            "EnclosingMethod",
+            "SourceDebugExtension",
+            "Module",
+            "ModulePackages",
+            "ModuleMainClass",
+            "<init>",
+            "<clinit>",
+            "this"
+    );
 
     private ClassBytecodeLocator() {
     }
@@ -26,8 +61,9 @@ public final class ClassBytecodeLocator {
     }
 
     /**
-     * Extracts all UTF-8 string literals referenced by CONSTANT_String entries (plus raw UTF-8 entries
-     * for annotation values / static final constants) into a single searchable string.
+     * Extracts string literals referenced by CONSTANT_String entries plus non-metadata UTF-8 entries
+     * (such as annotation string values), skipping bytecode descriptors, class/member names, and JVM attributes
+     * to keep memory footprint small.
      */
     public static String extractSearchableText(byte[] data) {
         if (data == null || data.length < 10 || !isClassFile(data)) {
@@ -37,20 +73,78 @@ public final class ClassBytecodeLocator {
             int pos = 8;
             int cpCount = readU2(data, pos);
             pos += 2;
-            StringBuilder sb = new StringBuilder(Math.min(data.length, 4096));
+            if (cpCount <= 1) {
+                return "";
+            }
+
+            int[] utf8Offsets = new int[cpCount];
+            int[] utf8Lengths = new int[cpCount];
+            boolean[] isStringTarget = new boolean[cpCount];
+            boolean[] isMetadataUtf8 = new boolean[cpCount];
+
             for (int i = 1; i < cpCount && pos < data.length; i++) {
                 int tag = data[pos++] & 0xFF;
                 switch (tag) {
                     case 1: { // Utf8
+                        if (pos + 2 > data.length) {
+                            pos = data.length;
+                            break;
+                        }
                         int len = readU2(data, pos);
                         pos += 2;
                         if (pos + len > data.length) {
-                            return sb.toString();
+                            pos = data.length;
+                            break;
                         }
                         if (len > 0) {
-                            sb.append(new String(data, pos, len, StandardCharsets.UTF_8)).append('\n');
+                            utf8Offsets[i] = pos;
+                            utf8Lengths[i] = len;
                         }
                         pos += len;
+                        break;
+                    }
+                    case 8: { // String
+                        if (pos + 2 > data.length) {
+                            pos = data.length;
+                            break;
+                        }
+                        int idx = readU2(data, pos);
+                        if (idx > 0 && idx < cpCount) {
+                            isStringTarget[idx] = true;
+                        }
+                        pos += 2;
+                        break;
+                    }
+                    case 7:  // Class
+                    case 16: // MethodType
+                    case 19: // Module
+                    case 20: // Package
+                    {
+                        if (pos + 2 > data.length) {
+                            pos = data.length;
+                            break;
+                        }
+                        int idx = readU2(data, pos);
+                        if (idx > 0 && idx < cpCount) {
+                            isMetadataUtf8[idx] = true;
+                        }
+                        pos += 2;
+                        break;
+                    }
+                    case 12: { // NameAndType
+                        if (pos + 4 > data.length) {
+                            pos = data.length;
+                            break;
+                        }
+                        int nameIdx = readU2(data, pos);
+                        int descIdx = readU2(data, pos + 2);
+                        if (nameIdx > 0 && nameIdx < cpCount) {
+                            isMetadataUtf8[nameIdx] = true;
+                        }
+                        if (descIdx > 0 && descIdx < cpCount) {
+                            isMetadataUtf8[descIdx] = true;
+                        }
+                        pos += 4;
                         break;
                     }
                     case 3:
@@ -58,7 +152,6 @@ public final class ClassBytecodeLocator {
                     case 9:
                     case 10:
                     case 11:
-                    case 12:
                     case 17:
                     case 18:
                         pos += 4;
@@ -68,24 +161,71 @@ public final class ClassBytecodeLocator {
                         pos += 8;
                         i++;
                         break;
-                    case 7:
-                    case 8:
-                    case 16:
-                    case 19:
-                    case 20:
-                        pos += 2;
-                        break;
                     case 15:
                         pos += 3;
                         break;
                     default:
-                        return sb.toString();
+                        pos = data.length;
+                        break;
                 }
+            }
+
+            StringBuilder sb = new StringBuilder(Math.min(data.length / 4 + 64, 2048));
+            for (int i = 1; i < cpCount; i++) {
+                int len = utf8Lengths[i];
+                if (len <= 0) {
+                    continue;
+                }
+                int off = utf8Offsets[i];
+                if (isStringTarget[i]) {
+                    sb.append(new String(data, off, len, StandardCharsets.UTF_8)).append('\n');
+                    continue;
+                }
+                if (isMetadataUtf8[i] || len < 2) {
+                    continue;
+                }
+                if (looksLikeJvmDescriptor(data, off, len)) {
+                    continue;
+                }
+                String s = new String(data, off, len, StandardCharsets.UTF_8);
+                if (JVM_ATTR_NAMES.contains(s)) {
+                    continue;
+                }
+                sb.append(s).append('\n');
             }
             return sb.toString();
         } catch (Exception ignored) {
             return "";
         }
+    }
+
+    private static boolean looksLikeJvmDescriptor(byte[] data, int off, int len) {
+        byte first = data[off];
+        byte last = data[off + len - 1];
+        // Method descriptor: (...)V or (...)L...;
+        if (first == '(') {
+            for (int i = off + 1; i < off + len; i++) {
+                byte b = data[i];
+                if (b == ' ' || b == '\t' || b == '\n' || b == '\r') {
+                    return false;
+                }
+                if (b == ')') {
+                    return i + 1 < off + len;
+                }
+            }
+            return false;
+        }
+        // Class/array descriptor: Ljava/lang/String; or [Ljava/lang/String;
+        if ((first == 'L' || first == '[') && last == ';') {
+            for (int i = off + 1; i < off + len - 1; i++) {
+                byte b = data[i];
+                if (b == ' ' || b == '\t' || b == '\n' || b == '\r') {
+                    return false;
+                }
+            }
+            return true;
+        }
+        return false;
     }
 
     /**
@@ -96,7 +236,6 @@ public final class ClassBytecodeLocator {
             return null;
         }
         try {
-            String needle = caseSensitive ? primaryKeyword : primaryKeyword.toLowerCase(Locale.ROOT);
             int pos = 8;
             int cpCount = readU2(data, pos);
             pos += 2;
@@ -114,8 +253,7 @@ public final class ClassBytecodeLocator {
                         String s = new String(data, pos, len, StandardCharsets.UTF_8);
                         pos += len;
                         utf8Pool[i] = s;
-                        String cmp = caseSensitive ? s : s.toLowerCase(Locale.ROOT);
-                        if (cmp.contains(needle)) {
+                        if (containsText(s, primaryKeyword, caseSensitive)) {
                             matchedUtf8.add(i);
                         }
                         break;
@@ -250,9 +388,7 @@ public final class ClassBytecodeLocator {
         if (text == null || primaryKeyword == null || primaryKeyword.isEmpty()) {
             return 1;
         }
-        String hay = caseSensitive ? text : text.toLowerCase(Locale.ROOT);
-        String needle = caseSensitive ? primaryKeyword : primaryKeyword.toLowerCase(Locale.ROOT);
-        int idx = hay.indexOf(needle);
+        int idx = indexOfText(text, primaryKeyword, 0, text.length(), caseSensitive);
         if (idx < 0) {
             return 1;
         }
@@ -263,6 +399,57 @@ public final class ClassBytecodeLocator {
             }
         }
         return line;
+    }
+
+    public static boolean containsText(String haystack, String needle, boolean caseSensitive) {
+        return indexOfText(haystack, needle, 0, haystack.length(), caseSensitive) >= 0;
+    }
+
+    public static int indexOfText(String haystack, String needle, int fromIndex, int endIndex, boolean caseSensitive) {
+        if (haystack == null || needle == null) {
+            return -1;
+        }
+        int needleLen = needle.length();
+        int safeEnd = Math.min(endIndex, haystack.length());
+        int safeStart = Math.max(0, fromIndex);
+        if (needleLen == 0) {
+            return Math.min(safeStart, safeEnd);
+        }
+        int maxStart = safeEnd - needleLen;
+        if (safeStart > maxStart) {
+            return -1;
+        }
+        if (caseSensitive) {
+            int idx = haystack.indexOf(needle, safeStart);
+            return (idx >= 0 && idx <= maxStart) ? idx : -1;
+        }
+        char first = needle.charAt(0);
+        char firstLower = toLowerChar(first);
+        char firstUpper = toUpperChar(first);
+        for (int i = safeStart; i <= maxStart; i++) {
+            char c = haystack.charAt(i);
+            if (c != firstLower && c != firstUpper && toLowerChar(c) != firstLower) {
+                continue;
+            }
+            if (haystack.regionMatches(true, i, needle, 0, needleLen)) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    private static char toLowerChar(char c) {
+        if (c >= 'A' && c <= 'Z') {
+            return (char) (c + 32);
+        }
+        return c < 128 ? c : Character.toLowerCase(c);
+    }
+
+    private static char toUpperChar(char c) {
+        if (c >= 'a' && c <= 'z') {
+            return (char) (c - 32);
+        }
+        return c < 128 ? c : Character.toUpperCase(c);
     }
 
     private static int findLdcPc(byte[] data, int codeStart, int codeLen, Set<Integer> targets) {
@@ -303,7 +490,14 @@ public final class ClassBytecodeLocator {
                 }
                 int low = readS4(data, codeStart + base + 4);
                 int high = readS4(data, codeStart + base + 8);
-                pc = base + 12 + (high - low + 1) * 4;
+                if (high < low) {
+                    break;
+                }
+                long nextPc = base + 12L + ((long) high - (long) low + 1L) * 4L;
+                if (nextPc <= pc || nextPc > codeLen) {
+                    break;
+                }
+                pc = (int) nextPc;
             } else if (op == 0xAB) { // lookupswitch
                 int pad = (4 - ((pc + 1) % 4)) % 4;
                 int base = pc + 1 + pad;
@@ -311,7 +505,14 @@ public final class ClassBytecodeLocator {
                     break;
                 }
                 int npairs = readS4(data, codeStart + base + 4);
-                pc = base + 8 + npairs * 8;
+                if (npairs < 0) {
+                    break;
+                }
+                long nextPc = base + 8L + (long) npairs * 8L;
+                if (nextPc <= pc || nextPc > codeLen) {
+                    break;
+                }
+                pc = (int) nextPc;
             } else {
                 pc += 1;
             }
